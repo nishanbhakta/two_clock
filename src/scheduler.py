@@ -1,20 +1,35 @@
 """
-scheduler.py — Baseline scheduling policy.
+scheduler.py — Scheduling policies for baseline and decode-aware variants.
 
-Exact baseline rules from the problem statement and scoring specification:
+Baseline policy (`problem-statement.md`):
   1. Admit requests FIFO up to `max_active` (8).
-  2. In each step, decode one token for every already-decoding request in
-     admission order.
-  3. Then process one 128-token prefill chunk for the oldest active request
-     still in prefill.
-  4. Use one request per forward operation.
+  2. Decode one token for every already-decoding request in admission order,
+     one request per forward (`batch_decode=False`).
+  3. Process one 128-token prefill chunk for the oldest active request in prefill.
+
+Adaptive chunking + batched decode policy:
+  - Batches all already-decoding active requests into a single decode forward
+    (`batch_decode=True`), eliminating repeated per-stream weight reads and
+    kernel launches.
+  - Selects prefill chunk size from live decode & queue state:
+      * `chunk_no_decode` (256) when 0 requests are decoding.
+      * `chunk_light_decode` (128) when 1-2 requests are decoding (avoids
+        throttling early burst arrivals when only 1-2 streams have finished prefill).
+      * `chunk_with_decode` (64) when >= 3 requests are actively decoding
+        (protects steady decode streams from large prefill stalls).
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 
-from config import BASELINE_PREFILL_CHUNK_SIZE
+from config import (
+    ADAPTIVE_HEAVY_DECODE_THRESHOLD,
+    ADAPTIVE_PREFILL_CHUNK_LIGHT_DECODE,
+    ADAPTIVE_PREFILL_CHUNK_NO_DECODE,
+    ADAPTIVE_PREFILL_CHUNK_WITH_DECODE,
+    BASELINE_PREFILL_CHUNK_SIZE,
+)
 from src.request_manager import RequestManager, RequestState
 
 
@@ -25,10 +40,11 @@ class BaselineSchedulePlan:
     decode_requests: list[RequestState]
     prefill_request: RequestState | None
     prefill_chunk_size: int
+    batch_decode: bool = False
 
 
 class BaselineScheduler:
-    """Deterministic FIFO, decode-first, 128-token chunked prefill scheduler."""
+    """Deterministic FIFO, decode-first, fixed 128-token chunked prefill scheduler."""
 
     def __init__(self, chunk_size: int = BASELINE_PREFILL_CHUNK_SIZE) -> None:
         if chunk_size < 1:
@@ -49,4 +65,48 @@ class BaselineScheduler:
             decode_requests=decode_requests,
             prefill_request=prefill_request,
             prefill_chunk_size=self.chunk_size,
+            batch_decode=False,
+        )
+
+
+class AdaptiveChunkScheduler:
+    """
+    Queue- and decode-aware adaptive prefill chunk scheduler with batched decode.
+    """
+
+    def __init__(
+        self,
+        chunk_with_decode: int = ADAPTIVE_PREFILL_CHUNK_WITH_DECODE,
+        chunk_light_decode: int = ADAPTIVE_PREFILL_CHUNK_LIGHT_DECODE,
+        chunk_no_decode: int = ADAPTIVE_PREFILL_CHUNK_NO_DECODE,
+        heavy_decode_threshold: int = ADAPTIVE_HEAVY_DECODE_THRESHOLD,
+        batch_decode: bool = True,
+    ) -> None:
+        if chunk_with_decode < 1 or chunk_light_decode < 1 or chunk_no_decode < 1:
+            raise ValueError("All chunk sizes must be >= 1.")
+        if heavy_decode_threshold < 1:
+            raise ValueError("heavy_decode_threshold must be >= 1.")
+        self.chunk_with_decode = chunk_with_decode
+        self.chunk_light_decode = chunk_light_decode
+        self.chunk_no_decode = chunk_no_decode
+        self.heavy_decode_threshold = heavy_decode_threshold
+        self.batch_decode = batch_decode
+
+    def plan_step(self, request_manager: RequestManager) -> BaselineSchedulePlan:
+        decode_requests = request_manager.get_decoding_requests()
+        prefill_request = request_manager.get_oldest_prefill_request()
+        num_decoding = len(decode_requests)
+
+        if num_decoding == 0:
+            chunk_size = self.chunk_no_decode
+        elif num_decoding < self.heavy_decode_threshold:
+            chunk_size = self.chunk_light_decode
+        else:
+            chunk_size = self.chunk_with_decode
+
+        return BaselineSchedulePlan(
+            decode_requests=decode_requests,
+            prefill_request=prefill_request,
+            prefill_chunk_size=chunk_size,
+            batch_decode=self.batch_decode,
         )

@@ -30,8 +30,10 @@ except ImportError:
     TORCH_AVAILABLE = False
 
 if TORCH_AVAILABLE:
+    from src.decode import group_decode_buckets, run_batched_decode_step
     from src.engine import BaselineEngine
-    from src.kv_cache import get_cache_seq_length
+    from src.kv_cache import BatchedMockCache, get_cache_seq_length
+    from src.request_manager import RequestState, RequestStatus
     from submission import make_engine
 
 
@@ -117,8 +119,30 @@ class DeterministicPositionModel:
         use_cache: bool = True,
         cache_position: torch.Tensor | None = None,
     ):
-        past_len = get_cache_seq_length(past_key_values)
+        batch_size = int(input_ids.shape[0])
         seq_len = int(input_ids.shape[1])
+
+        if isinstance(past_key_values, BatchedMockCache):
+            assert seq_len == 1
+            max_past = max(past_key_values.past_lengths)
+            assert attention_mask.shape == (batch_size, max_past + 1)
+            logits = torch.zeros((batch_size, 1, self.vocab_size), dtype=torch.float32)
+            for bi, c in enumerate(past_key_values.caches):
+                req_past = c.seq_len
+                pad_len = max_past - req_past
+                assert int(position_ids[bi, 0].item()) == req_past
+                assert torch.all(attention_mask[bi, :pad_len] == 0)
+                assert torch.all(attention_mask[bi, pad_len:] == 1)
+                c.tokens.append(int(input_ids[bi, 0].item()))
+                c.seq_len += 1
+                target_tok = (sum(c.tokens) + len(c.tokens)) % self.vocab_size
+                logits[bi, 0, target_tok] = 10.0
+
+            self.trace.append((f"batched_decode_{batch_size}", max_past, 1))
+            return SimpleNamespace(logits=logits, past_key_values=past_key_values)
+
+        assert batch_size == 1
+        past_len = get_cache_seq_length(past_key_values)
         assert attention_mask.shape == (1, past_len + seq_len)
         assert torch.equal(
             position_ids,
@@ -133,12 +157,9 @@ class DeterministicPositionModel:
         phase = "decode" if past_len > 0 and seq_len == 1 else "prefill"
         self.trace.append((phase, past_len, seq_len))
 
-        # Carry full token sequence inside the fake cache so multi-request
-        # interleaving can never hide cache state corruption.
         history = list(past_key_values.tokens) if past_key_values is not None else []
         history.extend(int(t) for t in input_ids[0].tolist())
 
-        # Deterministic score peaking at `(sum(history) + len(history)) % vocab_size`
         target_tok = (sum(history) + len(history)) % self.vocab_size
         logits = torch.zeros((1, seq_len, self.vocab_size), dtype=torch.float32)
         logits[0, -1, target_tok] = 10.0
@@ -342,6 +363,112 @@ class TestBaselineEngine(unittest.TestCase):
 
         engine_b.step([], lambda rid, tok: emitted_b.append((rid, tok)))
         self.assertEqual(emitted_b, [])
+
+    def test_submission_variants_baseline_optimized_ablation(self):
+        canary = json.loads((ROOT / "adapter-canary.json").read_text(encoding="utf-8"))
+
+        for variant in ("baseline", "optimized", "ablation"):
+            model = CanarySyntheticModel(canary["next_token_logits"])
+            ctx = DummyContext(target=model, device="cpu", eos_id=canary["eos_id"], max_active=8)
+            engine = make_engine(ctx, variant)
+            emitted: list[int] = []
+            engine.step([canary["request"]], lambda _rid, tok: emitted.append(tok))
+            while engine.has_pending_work():
+                engine.step([], lambda _rid, tok: emitted.append(tok))
+            self.assertEqual(emitted, canary["expected_token_ids"], msg=f"Failed for {variant}")
+
+        with self.assertRaises(ValueError):
+            make_engine(DummyContext(target=CanarySyntheticModel(canary["next_token_logits"])), "unknown")  # type: ignore[arg-type]
+
+    def test_ablation_batched_decode_and_queue_aware_chunks(self):
+        model = DeterministicPositionModel()
+        ctx = DummyContext(target=model, device="cpu", eos_id=0, max_active=8)
+        engine = make_engine(ctx, "ablation")
+
+        # Case 1: Decode is empty -> 300-token prompt prefills as 256 + 44.
+        r_idle = {
+            "request_id": "idle-300",
+            "arrival_ms": 0,
+            "prompt_ids": list(range(1, 301)),
+            "output_tokens": 2,
+        }
+        engine.step([r_idle], lambda _rid, _tok: None)
+        while engine.has_pending_work():
+            engine.step([], lambda _rid, _tok: None)
+
+        prefill_chunks_idle = [seq for phase, _past, seq in model.trace if phase == "prefill"]
+        self.assertEqual(prefill_chunks_idle, [256, 44])
+
+        # Case 2: 1-3 active decoders -> 128-token prefill chunks;
+        # >=4 active decoders -> 64-token prefill chunks + batched decode!
+        model2 = DeterministicPositionModel()
+        engine2 = make_engine(DummyContext(target=model2, device="cpu", eos_id=0, max_active=8), "ablation")
+
+        d0 = {"request_id": "d0", "arrival_ms": 0, "prompt_ids": [1, 2], "output_tokens": 10}
+        d1 = {"request_id": "d1", "arrival_ms": 0, "prompt_ids": [3, 4, 5], "output_tokens": 10}
+        d2 = {"request_id": "d2", "arrival_ms": 0, "prompt_ids": [6, 7, 8, 9], "output_tokens": 10}
+        d3 = {"request_id": "d3", "arrival_ms": 0, "prompt_ids": [2, 4, 6, 8, 10], "output_tokens": 10}
+        long_req = {"request_id": "long", "arrival_ms": 0, "prompt_ids": [7] * 300, "output_tokens": 2}
+
+        emitted: dict[str, list[int]] = {r["request_id"]: [] for r in (d0, d1, d2, d3, long_req)}
+        emit = lambda rid, tok: emitted[rid].append(tok)
+
+        # Step 1: d0 prefills (2)
+        # Step 2: d0 decodes, d1 prefills (3) -> 2 decoders
+        # Step 3: batched_decode_2, d2 prefills (4) -> 3 decoders
+        # Step 4: batched_decode_3, d3 prefills (5) -> 4 decoders
+        # Step 5+: batched_decode_4, long prefills [64, 64, 64, 64, 44]
+        engine2.step([d0, d1, d2, d3, long_req], emit)
+        while engine2.has_pending_work():
+            engine2.step([], emit)
+
+        prefill_chunks = [seq for phase, _past, seq in model2.trace if phase == "prefill"]
+        self.assertEqual(prefill_chunks, [2, 3, 4, 5, 64, 64, 64, 64, 44])
+        self.assertTrue(any(phase == "batched_decode_4" for phase, _, _ in model2.trace))
+
+        for req in (d0, d1, d2, d3, long_req):
+            self.assertEqual(emitted[req["request_id"]], oracle_generate_single(DeterministicPositionModel(), req))
+
+        # Verify 1-2 active decoders uses 128-token chunks (light decode regime).
+        model3 = DeterministicPositionModel()
+        engine3 = make_engine(DummyContext(target=model3, device="cpu", eos_id=0, max_active=8), "ablation")
+        light_d = {"request_id": "ld", "arrival_ms": 0, "prompt_ids": [1, 2], "output_tokens": 5}
+        light_p = {"request_id": "lp", "arrival_ms": 0, "prompt_ids": [5] * 200, "output_tokens": 2}
+        engine3.step([light_d, light_p], lambda _r, _t: None)
+        while engine3.has_pending_work():
+            engine3.step([], lambda _r, _t: None)
+        self.assertEqual([seq for phase, _, seq in model3.trace if phase == "prefill"], [2, 128, 72])
+
+    def test_decode_length_bucketing_and_tie_guard_fallback(self):
+        short0 = RequestState("s0", 0.0, [1], 4, RequestStatus.DECODE, 1, 1, 5, FakeCache(155))
+        short1 = RequestState("s1", 0.0, [1], 4, RequestStatus.DECODE, 1, 1, 6, FakeCache(160))
+        long0 = RequestState("p0", 0.0, [1], 4, RequestStatus.DECODE, 1, 1, 7, FakeCache(768))
+
+        buckets = group_decode_buckets([short0, long0, short1], max_pad=64)
+        self.assertEqual([[r.request_id for r in b] for b in buckets], [["s0", "s1"], ["p0"]])
+
+        # Simulate a batched forward where row 1 has a near-tie (margin 0.01 <= 0.08)
+        # that only resolves accurately on the unpadded batch=1 fallback!
+        class NearTieModel:
+            def forward(self, input_ids, attention_mask, position_ids, past_key_values=None, use_cache=True, cache_position=None):
+                b = int(input_ids.shape[0])
+                logits = torch.zeros((b, 1, 10), dtype=torch.float32)
+                if isinstance(past_key_values, BatchedMockCache):
+                    logits[0, 0, 3] = 10.0  # clear winner for row 0
+                    logits[1, 0, 8] = 5.00
+                    logits[1, 0, 2] = 4.99  # near-tie margin = 0.01 -> triggers fallback!
+                    return SimpleNamespace(logits=logits, past_key_values=past_key_values)
+                # Unpadded batch=1 fallback picks true winner 2
+                logits[0, 0, 2] = 5.01
+                logits[0, 0, 8] = 5.00
+                return SimpleNamespace(logits=logits, past_key_values=FakeCache(get_cache_seq_length(past_key_values) + 1))
+
+            def __call__(self, **kwargs):
+                return self.forward(**kwargs)
+
+        tokens, calls = run_batched_decode_step(NearTieModel(), [short0, short1], device="cpu")
+        self.assertEqual(tokens, [3, 2])
+        self.assertEqual(calls, 2)  # 1 batched call + 1 fallback verification
 
 
 if __name__ == "__main__":

@@ -27,9 +27,13 @@ MAX_PROMPT_LENGTH = 768               # Prompt can be up to 768 tokens
 MAX_OUTPUT_TOKENS = 64                # Each request generates 1-64 tokens
 
 # ---------------------------------------------------------------------------
-# Baseline settings  (Section "Run your practice experiment" in the PDF)
+# Baseline & ablation chunk settings
 # ---------------------------------------------------------------------------
-BASELINE_PREFILL_CHUNK_SIZE = 128     # One 128-token prefill chunk per step
+BASELINE_PREFILL_CHUNK_SIZE = 128          # One 128-token prefill chunk per step
+ADAPTIVE_PREFILL_CHUNK_WITH_DECODE = 64    # Smaller chunks protect >=4 active decode streams
+ADAPTIVE_PREFILL_CHUNK_LIGHT_DECODE = 128  # Balanced chunks when 1-3 decode streams are active
+ADAPTIVE_PREFILL_CHUNK_NO_DECODE = 256     # Larger chunks speed up TTFT when decode is idle
+ADAPTIVE_HEAVY_DECODE_THRESHOLD = 4        # Switch to 64-token chunks at >=4 active decoders
 
 # ---------------------------------------------------------------------------
 # Hardware profiles

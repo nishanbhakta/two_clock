@@ -28,6 +28,7 @@ import torch
 
 from config import DEVICE
 from load_model import load_model, load_tokenizer, report_gpu_memory
+from src.kv_cache import get_cache_seq_length
 
 
 def manual_greedy_generate(
@@ -84,6 +85,8 @@ def manual_greedy_generate(
         # PREFILL: Process all prompt tokens in one forward pass
         # ===================================================================
         print(f"\n--- Prefill ({len(input_ids)} tokens) ---")
+        if device.startswith("cuda"):
+            torch.cuda.synchronize(device)
         t0 = time.perf_counter()
 
         outputs = model(
@@ -92,6 +95,8 @@ def manual_greedy_generate(
             use_cache=True,             # Ask the model to return a KV cache
         )
 
+        if device.startswith("cuda"):
+            torch.cuda.synchronize(device)
         prefill_time = time.perf_counter() - t0
 
         # outputs.logits shape: [batch=1, seq_len, vocab_size]
@@ -110,14 +115,8 @@ def manual_greedy_generate(
         print(f"  Prefill time:    {prefill_time*1000:.1f} ms")
         print(f"  First token ID:  {next_token_id}")
         print(f"  First token:     '{tokenizer.decode([next_token_id])}'")
-        print(f"  KV cache layers: {len(past_key_values)}")
-
-        # Inspect KV cache shape (layer 0):
-        # Each layer has (key_tensor, value_tensor)
-        # Shape: [batch, num_heads, seq_len, head_dim]
-        k0 = past_key_values[0][0]
-        print(f"  KV cache shape (layer 0 key): {k0.shape}")
-        print(f"  → {k0.shape[2]} positions cached (= prompt length)")
+        cached_positions = get_cache_seq_length(past_key_values)
+        print(f"  KV cache positions: {cached_positions} (= prompt length)")
 
         # ===================================================================
         # DECODE: Generate remaining tokens one at a time
@@ -125,6 +124,8 @@ def manual_greedy_generate(
         print(f"\n--- Decode ({max_new_tokens - 1} more tokens) ---")
 
         for step in range(1, max_new_tokens):
+            if device.startswith("cuda"):
+                torch.cuda.synchronize(device)
             t0 = time.perf_counter()
 
             # Feed ONLY the last generated token, plus the KV cache.
@@ -139,6 +140,8 @@ def manual_greedy_generate(
                 use_cache=True,                    # Keep extending the cache
             )
 
+            if device.startswith("cuda"):
+                torch.cuda.synchronize(device)
             decode_time = time.perf_counter() - t0
 
             # Update the cache with the new token's contribution

@@ -11,6 +11,20 @@ python -m pip install -r benchmark/requirements.txt
 python benchmark/prepare_inputs.py --out public-inputs.json
 ```
 
+## Run a practice replay
+
+With the Conda base environment active and the public inputs prepared, run all
+three variants for three trials on both public workloads:
+
+```powershell
+python benchmark/run_practice.py
+```
+
+The runner writes timestamped token outputs and environment details to
+`results/practice.json`. For local RTX 3050 exploration, the device is
+auto-detected; these timings are not substitutes for the required Colab T4
+measurements.
+
 For GPU experiments, select one hosted Colab NVIDIA T4 and run:
 
 ```bash

@@ -130,6 +130,52 @@ class TestQwenBaselineParity(unittest.TestCase):
             rid = req["request_id"]
             self.assertEqual(actual[rid], expected[rid], msg=f"Mismatch on {rid}")
 
+    def test_ablation_dynamic_chunks_match_oracle_exactly(self) -> None:
+        from submission import make_engine
+
+        prompts = [
+            ("a0", "The capital of France is", 5),
+            ("a1", "Read these notes from the materials room:\n" * 24, 4),  # > 256 tokens
+            ("a2", "Inventory item 42:", 4),
+        ]
+        requests = [
+            {
+                "request_id": rid,
+                "arrival_ms": float(idx * 5),
+                "prompt_ids": self.tokenizer.encode(text, add_special_tokens=False),
+                "output_tokens": out_len,
+            }
+            for idx, (rid, text, out_len) in enumerate(prompts)
+        ]
+
+        expected = {
+            req["request_id"]: run_single_request_oracle(
+                self.model,
+                req["prompt_ids"],
+                req["output_tokens"],
+                self.device,
+            )
+            for req in requests
+        }
+
+        ctx = LocalContext(
+            target=self.model,
+            device=self.device,
+            eos_id=int(self.tokenizer.eos_token_id),
+            max_active=8,
+        )
+        engine = make_engine(ctx, "ablation")
+
+        actual: dict[str, list[int]] = {req["request_id"]: [] for req in requests}
+        engine.step([requests[0]], lambda rid, tok: actual[rid].append(tok))
+        engine.step([requests[1], requests[2]], lambda rid, tok: actual[rid].append(tok))
+        while engine.has_pending_work():
+            engine.step([], lambda rid, tok: actual[rid].append(tok))
+
+        for req in requests:
+            rid = req["request_id"]
+            self.assertEqual(actual[rid], expected[rid], msg=f"Ablation mismatch on {rid}")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
