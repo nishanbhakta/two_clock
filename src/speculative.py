@@ -172,8 +172,9 @@ def run_speculative_decode_step(
             break
 
     if need_exact_fallback:
-        # Keep `[pending_tok] + matched_drafts` (`1 + pos` tokens), crop the rest.
-        reject_count = seq_len - (1 + len(committed))
+        # Keep only `[old_pending] + accepted_before_tie` (`len(committed)` tokens),
+        # so `state.pending_token_id` is NOT duplicated when `run_decode_step` runs.
+        reject_count = seq_len - len(committed)
         crop_cache_tail(updated_cache, reject_count)
         state.past_key_values = updated_cache
         # Now `state.pending_token_id` holds the token right before the ambiguous position.
