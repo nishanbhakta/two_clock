@@ -41,6 +41,8 @@ class BaselineSchedulePlan:
     prefill_request: RequestState | None
     prefill_chunk_size: int
     batch_decode: bool = False
+    use_speculative: bool = False
+    max_spec_draft: int = 0
 
 
 class BaselineScheduler:
@@ -81,6 +83,8 @@ class AdaptiveChunkScheduler:
         chunk_no_decode: int = ADAPTIVE_PREFILL_CHUNK_NO_DECODE,
         heavy_decode_threshold: int = ADAPTIVE_HEAVY_DECODE_THRESHOLD,
         batch_decode: bool = True,
+        use_speculative: bool = False,
+        max_spec_draft: int = 0,
     ) -> None:
         if chunk_with_decode < 1 or chunk_light_decode < 1 or chunk_no_decode < 1:
             raise ValueError("All chunk sizes must be >= 1.")
@@ -91,6 +95,8 @@ class AdaptiveChunkScheduler:
         self.chunk_no_decode = chunk_no_decode
         self.heavy_decode_threshold = heavy_decode_threshold
         self.batch_decode = batch_decode
+        self.use_speculative = use_speculative
+        self.max_spec_draft = max_spec_draft
 
     def plan_step(self, request_manager: RequestManager) -> BaselineSchedulePlan:
         decode_requests = request_manager.get_decoding_requests()
@@ -104,9 +110,16 @@ class AdaptiveChunkScheduler:
         else:
             chunk_size = self.chunk_with_decode
 
+        # Only run multi-token speculative verification when no prefill is active:
+        # avoids adding verify latency to steady-stream gaps under prefill load
+        # and keeps active streams' KV caches aligned during prefill contention.
+        allow_spec = self.use_speculative and (prefill_request is None)
+
         return BaselineSchedulePlan(
             decode_requests=decode_requests,
             prefill_request=prefill_request,
             prefill_chunk_size=chunk_size,
             batch_decode=self.batch_decode,
+            use_speculative=allow_spec,
+            max_spec_draft=self.max_spec_draft,
         )

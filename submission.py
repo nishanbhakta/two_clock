@@ -29,8 +29,15 @@ from config import (
     ADAPTIVE_PREFILL_CHUNK_LIGHT_DECODE,
     ADAPTIVE_PREFILL_CHUNK_NO_DECODE,
     ADAPTIVE_PREFILL_CHUNK_WITH_DECODE,
+    OPTIMIZED_MAX_SPEC_DRAFT,
+    OPTIMIZED_PREFILL_CHUNK_LIGHT_DECODE,
+    OPTIMIZED_PREFILL_CHUNK_NO_DECODE,
+    OPTIMIZED_PREFILL_CHUNK_WITH_DECODE,
+    OPTIMIZED_PREFIX_BLOCK_SIZE,
+    OPTIMIZED_PREFIX_MAX_BLOCKS,
 )
 from src.engine import BaselineEngine
+from src.prefix_cache import PrefixCache
 from src.scheduler import AdaptiveChunkScheduler
 
 
@@ -42,9 +49,9 @@ def make_engine(
     Create a fresh engine instance using the judge-provided context.
 
     Never reloads or mutates `context.target`; every returned engine starts with
-    empty request queues and empty KV cache state.
+    empty request queues, empty KV caches, and empty prefix cache state.
     """
-    if variant in ("baseline", "optimized"):
+    if variant == "baseline":
         return BaselineEngine(
             target=context.target,
             device=context.device,
@@ -63,6 +70,26 @@ def make_engine(
                 chunk_no_decode=ADAPTIVE_PREFILL_CHUNK_NO_DECODE,
                 heavy_decode_threshold=ADAPTIVE_HEAVY_DECODE_THRESHOLD,
                 batch_decode=True,
+            ),
+        )
+    if variant == "optimized":
+        return BaselineEngine(
+            target=context.target,
+            device=context.device,
+            eos_id=context.eos_id,
+            max_active=context.max_active,
+            scheduler=AdaptiveChunkScheduler(
+                chunk_with_decode=OPTIMIZED_PREFILL_CHUNK_WITH_DECODE,
+                chunk_light_decode=OPTIMIZED_PREFILL_CHUNK_LIGHT_DECODE,
+                chunk_no_decode=OPTIMIZED_PREFILL_CHUNK_NO_DECODE,
+                heavy_decode_threshold=ADAPTIVE_HEAVY_DECODE_THRESHOLD,
+                batch_decode=True,
+                use_speculative=True,
+                max_spec_draft=OPTIMIZED_MAX_SPEC_DRAFT,
+            ),
+            prefix_cache=PrefixCache(
+                block_size=OPTIMIZED_PREFIX_BLOCK_SIZE,
+                max_blocks=OPTIMIZED_PREFIX_MAX_BLOCKS,
             ),
         )
     raise ValueError(f"Unknown engine variant: {variant!r}")

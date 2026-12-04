@@ -19,17 +19,20 @@ from config import BASELINE_PREFILL_CHUNK_SIZE, MAX_ACTIVE_REQUESTS
 from src.decode import group_decode_buckets, run_batched_decode_step, run_decode_step
 from src.kv_cache import supports_cache_position
 from src.prefill import run_prefill_chunk
+from src.prefix_cache import PrefixCache
 from src.request_manager import RequestManager
 from src.scheduler import AdaptiveChunkScheduler, BaselineScheduler
+from src.speculative import run_batched_speculative_step
 
 
 class BaselineEngine:
     """
-    Single-request-per-forward inference engine implementing `step(arrivals, emit)`.
+    Inference engine implementing `step(arrivals, emit)` across all variants.
 
-    By default uses `BaselineScheduler` (fixed 128-token prefill chunks). Passing
-    an `AdaptiveChunkScheduler` swaps only the prefill chunk-size policy while
-    keeping admission, decode ordering, and KV cache ownership identical.
+    - `baseline`: fixed 128-token prefill chunks, 1 request per forward.
+    - `ablation`: length-bucketed batched decode + adaptive 64/128/256 chunks.
+    - `optimized`: batched speculative prompt-lookup verification + intra-replay
+      prefix KV reuse + adaptive 32/128/256 chunks.
     """
 
     def __init__(
@@ -40,6 +43,7 @@ class BaselineEngine:
         max_active: int = MAX_ACTIVE_REQUESTS,
         prefill_chunk_size: int = BASELINE_PREFILL_CHUNK_SIZE,
         scheduler: BaselineScheduler | AdaptiveChunkScheduler | None = None,
+        prefix_cache: PrefixCache | None = None,
     ) -> None:
         self.target = target
         self.device = device
@@ -54,6 +58,7 @@ class BaselineEngine:
             if scheduler is not None
             else BaselineScheduler(chunk_size=prefill_chunk_size)
         )
+        self.prefix_cache = prefix_cache
 
         # Lightweight runtime counters for debugging and later trace analysis.
         self.stats: dict[str, int] = {
@@ -63,6 +68,7 @@ class BaselineEngine:
             "prefill_forwards": 0,
             "prefill_tokens_processed": 0,
             "tokens_emitted": 0,
+            "speculative_extra_commits": 0,
             "retired_requests": 0,
         }
         self.prefill_chunk_counts: dict[int, int] = {}
@@ -89,19 +95,35 @@ class BaselineEngine:
 
         plan = self.scheduler.plan_step(self.request_manager)
 
-        # 1. Decode phase: length-bucketed batched decode (+ near-tie guard) when enabled.
-        if plan.batch_decode and len(plan.decode_requests) > 1:
+        # 1. Decode phase: speculative/batched decode when enabled, else 1 forward per request.
+        if plan.batch_decode and plan.decode_requests:
             for bucket in group_decode_buckets(plan.decode_requests):
-                token_ids, calls = run_batched_decode_step(
-                    model=self.target,
-                    states=bucket,
-                    device=self.device,
-                    use_cache_position=self._use_cache_position,
-                )
-                self.stats["decode_forwards"] += calls
-                self.stats["tokens_emitted"] += len(token_ids)
-                for req, token_id in zip(bucket, token_ids):
-                    emit(req.request_id, int(token_id))
+                if plan.use_speculative and plan.max_spec_draft > 0:
+                    committed_lists, calls = run_batched_speculative_step(
+                        model=self.target,
+                        states=bucket,
+                        device=self.device,
+                        max_draft=plan.max_spec_draft,
+                        use_cache_position=self._use_cache_position,
+                    )
+                    self.stats["decode_forwards"] += calls
+                    for req, tok_list in zip(bucket, committed_lists):
+                        self.stats["tokens_emitted"] += len(tok_list)
+                        if len(tok_list) > 1:
+                            self.stats["speculative_extra_commits"] += len(tok_list) - 1
+                        for tok in tok_list:
+                            emit(req.request_id, int(tok))
+                else:
+                    token_ids, calls = run_batched_decode_step(
+                        model=self.target,
+                        states=bucket,
+                        device=self.device,
+                        use_cache_position=self._use_cache_position,
+                    )
+                    self.stats["decode_forwards"] += calls
+                    self.stats["tokens_emitted"] += len(token_ids)
+                    for req, token_id in zip(bucket, token_ids):
+                        emit(req.request_id, int(token_id))
         else:
             for req in plan.decode_requests:
                 token_id = run_decode_step(
@@ -114,7 +136,7 @@ class BaselineEngine:
                 self.stats["tokens_emitted"] += 1
                 emit(req.request_id, int(token_id))
 
-        # 2. Prefill phase: 1 chunk (<= 128 tokens) for oldest prefilling request.
+        # 2. Prefill phase: 1 chunk for oldest prefilling request.
         if plan.prefill_request is not None:
             first_token_id, processed_tokens = run_prefill_chunk(
                 model=self.target,
@@ -122,6 +144,7 @@ class BaselineEngine:
                 chunk_size=plan.prefill_chunk_size,
                 device=self.device,
                 use_cache_position=self._use_cache_position,
+                prefix_cache=self.prefix_cache,
             )
             self.stats["prefill_forwards"] += 1
             self.stats["prefill_tokens_processed"] += processed_tokens

@@ -215,3 +215,39 @@ def scatter_batched_cache_updates(
     if isinstance(batched_cache, BatchedMockCache):
         for batch_idx in target_indices:
             per_req_caches[batch_idx] = batched_cache.caches[batch_idx]
+
+
+def scatter_batched_slice_updates(
+    per_req_caches: list[Any],
+    batched_cache: Any,
+    max_past_len: int,
+    keep_counts: list[int],
+) -> None:
+    """
+    Copy variable-length accepted speculative slices (`[max_past_len : max_past_len + keep]`)
+    from a batched `[B, S]` forward back into each request's unpadded cache.
+    """
+    if not any(k > 0 for k in keep_counts):
+        return
+
+    if hasattr(batched_cache, "layers"):
+        num_layers = len(batched_cache.layers)
+        for layer_idx in range(num_layers):
+            batch_layer = batched_cache.layers[layer_idx]
+            keys_all = batch_layer.keys
+            vals_all = batch_layer.values
+            for batch_idx, keep in enumerate(keep_counts):
+                if keep <= 0:
+                    continue
+                end_pos = max_past_len + keep
+                per_req_caches[batch_idx].update(
+                    keys_all[batch_idx : batch_idx + 1, :, max_past_len:end_pos, :],
+                    vals_all[batch_idx : batch_idx + 1, :, max_past_len:end_pos, :],
+                    layer_idx,
+                )
+        return
+
+    if isinstance(batched_cache, BatchedMockCache):
+        for batch_idx, keep in enumerate(keep_counts):
+            if keep > 0:
+                per_req_caches[batch_idx] = batched_cache.caches[batch_idx]

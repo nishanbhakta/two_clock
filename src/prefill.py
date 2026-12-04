@@ -23,22 +23,14 @@ def run_prefill_chunk(
     chunk_size: int,
     device: str | torch.device,
     use_cache_position: bool = True,
+    prefix_cache: Any = None,
 ) -> tuple[int | None, int]:
     """
     Advance a request's prompt prefill by up to `chunk_size` tokens.
 
-    Args:
-        model: Target causal LM.
-        state: Request currently in `RequestStatus.PREFILL`.
-        chunk_size: Maximum prompt tokens to process in this forward pass.
-        device: Device where the model resides.
-        use_cache_position: Whether `model.forward` accepts `cache_position`.
-
-    Returns:
-        (committed_token_id, processed_tokens):
-          - `committed_token_id` is an integer if this chunk completed the prompt
-            (the first generated token), or `None` if more prompt tokens remain.
-          - `processed_tokens` is the number of prompt tokens processed in this chunk.
+    When `prefix_cache` is provided and the request has not prefilled any tokens
+    yet, reuses the longest cached block-aligned prefix before running the
+    remaining suffix.
     """
     if state.status != RequestStatus.PREFILL:
         raise ValueError(
@@ -46,6 +38,15 @@ def run_prefill_chunk(
         )
     if chunk_size < 1:
         raise ValueError(f"chunk_size must be >= 1, got {chunk_size}")
+
+    if prefix_cache is not None and state.prefilled_tokens == 0 and state.past_key_values is None:
+        restored, matched_len = prefix_cache.lookup(
+            state.prompt_ids,
+            model_config=getattr(model, "config", None),
+        )
+        if restored is not None and matched_len > 0:
+            state.past_key_values = restored
+            state.prefilled_tokens = matched_len
 
     start = state.prefilled_tokens
     end = min(start + chunk_size, state.prompt_len)
@@ -67,10 +68,15 @@ def run_prefill_chunk(
     if not state.is_prefill_complete:
         return None, processed_tokens
 
+    # Save complete prefix blocks before subsequent decode steps modify the cache.
+    if prefix_cache is not None:
+        prefix_cache.insert_prompt(state.prompt_ids, state.past_key_values)
+
     first_token_logits = logits[0, -1, :]
     first_token_id = select_greedy_token(first_token_logits)
 
     state.pending_token_id = first_token_id
+    state.generated_tokens.append(first_token_id)
     state.generated_count += 1
 
     # EOS does NOT terminate generation early; only reaching output_tokens does.

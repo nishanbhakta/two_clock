@@ -176,6 +176,54 @@ class TestQwenBaselineParity(unittest.TestCase):
             rid = req["request_id"]
             self.assertEqual(actual[rid], expected[rid], msg=f"Ablation mismatch on {rid}")
 
+    def test_optimized_prefix_and_speculative_match_oracle_exactly(self) -> None:
+        from submission import make_engine
+
+        shared_header = "Read these notes from the materials room and continue the inventory in the same format.\n"
+        rec = "A volunteer labels a blue crate with the inspection date and returns the clipboard to the desk.\n"
+        prompts = [
+            ("o0", shared_header + rec * 5 + "Next entry:", 12),
+            ("o1", shared_header + rec * 5 + "Next entry:", 10),  # exact repeated prompt -> prefix reuse
+            ("o2", shared_header + rec * 10 + "Next entry:", 8),  # > 128 tokens + shared prefix
+        ]
+        requests = [
+            {
+                "request_id": rid,
+                "arrival_ms": float(idx * 5),
+                "prompt_ids": self.tokenizer.encode(text, add_special_tokens=False),
+                "output_tokens": out_len,
+            }
+            for idx, (rid, text, out_len) in enumerate(prompts)
+        ]
+
+        expected = {
+            req["request_id"]: run_single_request_oracle(
+                self.model,
+                req["prompt_ids"],
+                req["output_tokens"],
+                self.device,
+            )
+            for req in requests
+        }
+
+        ctx = LocalContext(
+            target=self.model,
+            device=self.device,
+            eos_id=int(self.tokenizer.eos_token_id),
+            max_active=8,
+        )
+        engine = make_engine(ctx, "optimized")
+
+        actual: dict[str, list[int]] = {req["request_id"]: [] for req in requests}
+        engine.step([requests[0]], lambda rid, tok: actual[rid].append(tok))
+        engine.step([requests[1], requests[2]], lambda rid, tok: actual[rid].append(tok))
+        while engine.has_pending_work():
+            engine.step([], lambda rid, tok: actual[rid].append(tok))
+
+        for req in requests:
+            rid = req["request_id"]
+            self.assertEqual(actual[rid], expected[rid], msg=f"Optimized mismatch on {rid}")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

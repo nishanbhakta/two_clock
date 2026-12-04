@@ -35,6 +35,14 @@ ADAPTIVE_PREFILL_CHUNK_LIGHT_DECODE = 128  # Balanced chunks when 1-3 decode str
 ADAPTIVE_PREFILL_CHUNK_NO_DECODE = 256     # Larger chunks speed up TTFT when decode is idle
 ADAPTIVE_HEAVY_DECODE_THRESHOLD = 4        # Switch to 64-token chunks at >=4 active decoders
 
+# Optimized variant settings (prefix cache + prompt-lookup + 32-tok heavy chunk)
+OPTIMIZED_PREFILL_CHUNK_WITH_DECODE = 32
+OPTIMIZED_PREFILL_CHUNK_LIGHT_DECODE = 128
+OPTIMIZED_PREFILL_CHUNK_NO_DECODE = 256
+OPTIMIZED_MAX_SPEC_DRAFT = 6
+OPTIMIZED_PREFIX_BLOCK_SIZE = 32
+OPTIMIZED_PREFIX_MAX_BLOCKS = 128
+
 # ---------------------------------------------------------------------------
 # Hardware profiles
 # ---------------------------------------------------------------------------

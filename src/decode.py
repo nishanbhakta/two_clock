@@ -99,6 +99,7 @@ def run_decode_step(
 
     state.past_key_values = updated_cache
     state.pending_token_id = next_token_id
+    state.generated_tokens.append(next_token_id)
     state.generated_count += 1
 
     # EOS is treated as an ordinary token; stop only at `output_tokens`.
@@ -194,6 +195,7 @@ def run_batched_decode_step(
         next_token_id = select_greedy_token(logits_last[idx])
         state.past_key_values = per_req_caches[idx]
         state.pending_token_id = next_token_id
+        state.generated_tokens.append(next_token_id)
         state.generated_count += 1
         if state.is_finished:
             state.status = RequestStatus.FINISHED

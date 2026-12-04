@@ -12,7 +12,7 @@ at most once per request. The engine must:
 from __future__ import annotations
 
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
 
@@ -40,6 +40,7 @@ class RequestState:
     generated_count: int = 0
     pending_token_id: int | None = None
     past_key_values: Any = None
+    generated_tokens: list[int] = field(default_factory=list)
 
     @property
     def prompt_len(self) -> int:
@@ -48,6 +49,10 @@ class RequestState:
     @property
     def remaining_prompt_tokens(self) -> int:
         return self.prompt_len - self.prefilled_tokens
+
+    @property
+    def remaining_output_tokens(self) -> int:
+        return self.output_tokens - self.generated_count
 
     @property
     def is_prefill_complete(self) -> bool:
