@@ -43,6 +43,7 @@ class BaselineSchedulePlan:
     batch_decode: bool = False
     use_speculative: bool = False
     max_spec_draft: int = 0
+    max_decode_pad: int = 64
 
 
 class BaselineScheduler:
@@ -85,9 +86,14 @@ class AdaptiveChunkScheduler:
         batch_decode: bool = True,
         use_speculative: bool = False,
         max_spec_draft: int = 0,
+        chunk_deep_queue: int | None = None,
+        deep_queue_threshold: int = 3,
+        max_decode_pad: int = 64,
     ) -> None:
         if chunk_with_decode < 1 or chunk_light_decode < 1 or chunk_no_decode < 1:
             raise ValueError("All chunk sizes must be >= 1.")
+        if chunk_deep_queue is not None and chunk_deep_queue < 1:
+            raise ValueError("chunk_deep_queue must be >= 1.")
         if heavy_decode_threshold < 1:
             raise ValueError("heavy_decode_threshold must be >= 1.")
         self.chunk_with_decode = chunk_with_decode
@@ -97,6 +103,9 @@ class AdaptiveChunkScheduler:
         self.batch_decode = batch_decode
         self.use_speculative = use_speculative
         self.max_spec_draft = max_spec_draft
+        self.chunk_deep_queue = chunk_deep_queue
+        self.deep_queue_threshold = deep_queue_threshold
+        self.max_decode_pad = max_decode_pad
 
     def plan_step(self, request_manager: RequestManager) -> BaselineSchedulePlan:
         decode_requests = request_manager.get_decoding_requests()
@@ -107,6 +116,11 @@ class AdaptiveChunkScheduler:
             chunk_size = self.chunk_no_decode
         elif num_decoding < self.heavy_decode_threshold:
             chunk_size = self.chunk_light_decode
+        elif (
+            self.chunk_deep_queue is not None
+            and len(request_manager.waiting_queue) >= self.deep_queue_threshold
+        ):
+            chunk_size = self.chunk_deep_queue
         else:
             chunk_size = self.chunk_with_decode
 
@@ -122,4 +136,5 @@ class AdaptiveChunkScheduler:
             batch_decode=self.batch_decode,
             use_speculative=allow_spec,
             max_spec_draft=self.max_spec_draft,
+            max_decode_pad=self.max_decode_pad,
         )

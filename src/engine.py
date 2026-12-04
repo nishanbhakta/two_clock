@@ -97,7 +97,7 @@ class BaselineEngine:
 
         # 1. Decode phase: speculative/batched decode when enabled, else 1 forward per request.
         if plan.batch_decode and plan.decode_requests:
-            for bucket in group_decode_buckets(plan.decode_requests):
+            for bucket in group_decode_buckets(plan.decode_requests, max_pad=plan.max_decode_pad):
                 if plan.use_speculative and plan.max_spec_draft > 0:
                     committed_lists, calls = run_batched_speculative_step(
                         model=self.target,

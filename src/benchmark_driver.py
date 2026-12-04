@@ -164,6 +164,7 @@ def run_single_replay(
     use_cuda = context.device.startswith("cuda") and torch.cuda.is_available()
     _sync_if_cuda(context.device)
     if use_cuda:
+        torch.cuda.empty_cache()
         torch.cuda.reset_peak_memory_stats()
 
     engine = engine_factory(context, variant)

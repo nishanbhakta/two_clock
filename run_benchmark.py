@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import torch
-
+import time
 from config import DEVICE, MAX_ACTIVE_REQUESTS, MODEL_NAME, MODEL_REVISION
 from load_model import load_model, load_tokenizer
 from src.benchmark_driver import run_practice_suite
@@ -31,7 +31,7 @@ from submission import make_engine
 ROOT = Path(__file__).resolve().parent
 PUBLIC_WORKLOADS = ROOT / "public-workloads.json"
 
-
+t0 = time.time()
 @dataclass
 class RunnerContext:
     target: object
@@ -146,6 +146,7 @@ def main() -> None:
 
     print(format_comparison_table(results["summary"]))
     print(f"\nSaved raw results to {args.out}")
+    print(time.time() -  t0)
 
 
 if __name__ == "__main__":
