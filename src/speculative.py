@@ -19,7 +19,11 @@ from typing import Any
 import torch
 
 from config import MAX_COMMITS_PER_STEP
-from src.decode import DEFAULT_TIE_GUARD_MARGIN, run_batched_decode_step, run_decode_step
+from src.decode import (
+    DEFAULT_TIE_GUARD_MARGIN,
+    run_batched_decode_step,
+    run_decode_step,
+)
 from src.inference import select_greedy_token
 from src.kv_cache import (
     build_attention_mask,
@@ -30,6 +34,11 @@ from src.kv_cache import (
     scatter_batched_slice_updates,
 )
 from src.request_manager import RequestState, RequestStatus
+from src.row_decode import (
+    commit_row_kv_slices,
+    run_row_batched_forward,
+    supports_row_decode,
+)
 
 
 def propose_lookup_tokens(
@@ -107,7 +116,19 @@ def run_speculative_decode_step(
         tok = run_decode_step(model, state, device, use_cache_position=use_cache_position)
         return [tok], 1
 
-    # Verify [pending_token_id, d_1, ..., d_k] in one target forward pass.
+    if supports_row_decode(model, [state.past_key_values]):
+        tok_lists, calls = _run_row_speculative_verify(
+            model=model,
+            states=[state],
+            drafts_per_req=[draft_tokens],
+            per_req_caches=[state.past_key_values],
+            device=device,
+            use_cache_position=use_cache_position,
+            tie_guard_margin=tie_guard_margin,
+        )
+        return tok_lists[0], calls
+
+    # Verify [pending_token_id, d_1, ..., d_k] in one target forward pass (mock/legacy path).
     verify_ids = [state.pending_token_id] + draft_tokens
     past_len = get_cache_seq_length(state.past_key_values)
     seq_len = len(verify_ids)
@@ -194,6 +215,146 @@ def run_speculative_decode_step(
     return committed, forward_calls
 
 
+def _score_speculative_slices(
+    states: list[RequestState],
+    drafts_per_req: list[list[int]],
+    logits_per_req: list[torch.Tensor],
+    tie_guard_margin: float,
+) -> tuple[list[list[int]], list[int], list[int]]:
+    """Verify draft sequences per request and compute `(committed, keep_counts, fallback_indices)`."""
+    committed_all: list[list[int]] = []
+    keep_counts: list[int] = []
+    fallback_indices: list[int] = []
+
+    for idx, (state, drafts, req_logits) in enumerate(zip(states, drafts_per_req, logits_per_req)):
+        top2_vals, _ = torch.topk(req_logits, k=min(2, req_logits.shape[-1]), dim=-1)
+        row_committed: list[int] = []
+        matched_drafts = 0
+        hit_near_tie = False
+        valid_positions = 1 + len(drafts)
+
+        for pos in range(valid_positions):
+            if top2_vals.shape[-1] == 2 and tie_guard_margin > 0.0:
+                margin = float((top2_vals[pos, 0] - top2_vals[pos, 1]).item())
+                if margin <= tie_guard_margin:
+                    hit_near_tie = True
+                    break
+
+            target_tok = select_greedy_token(req_logits[pos])
+            row_committed.append(target_tok)
+            state.generated_tokens.append(target_tok)
+            state.generated_count += 1
+            state.pending_token_id = target_tok
+
+            if state.is_finished:
+                state.status = RequestStatus.FINISHED
+                break
+
+            if pos < len(drafts) and target_tok == drafts[pos]:
+                matched_drafts += 1
+            else:
+                break
+
+        committed_all.append(row_committed)
+        if state.is_finished:
+            keep_counts.append(0)
+        elif hit_near_tie:
+            keep_counts.append(len(row_committed))
+            fallback_indices.append(idx)
+        else:
+            keep_counts.append(1 + matched_drafts)
+
+    return committed_all, keep_counts, fallback_indices
+
+
+def _finalize_speculative_fallbacks(
+    model: Any,
+    states: list[RequestState],
+    per_req_caches: list[Any],
+    committed_all: list[list[int]],
+    fallback_indices: list[int],
+    device: str | torch.device,
+    use_cache_position: bool,
+) -> int:
+    """Assign updated caches and resolve near-tie fallback positions with exact `M=1` decode."""
+    for idx, state in enumerate(states):
+        if not state.is_finished:
+            state.past_key_values = per_req_caches[idx]
+
+    extra_forward_calls = 0
+    for idx in fallback_indices:
+        exact_tok = run_decode_step(model, states[idx], device, use_cache_position=use_cache_position)
+        committed_all[idx].append(exact_tok)
+        extra_forward_calls += 1
+    return extra_forward_calls
+
+
+def _run_row_speculative_verify(
+    model: Any,
+    states: list[RequestState],
+    drafts_per_req: list[list[int]],
+    per_req_caches: list[Any],
+    device: str | torch.device,
+    use_cache_position: bool,
+    tie_guard_margin: float,
+) -> tuple[list[list[int]], int]:
+    """
+    Verify candidate positions `[pending, d_1, ..., d_k]` as contiguous `q_len = 1`
+    rows inside `run_row_batched_forward`, avoiding causal `q_len > 1` SDPA drift
+    and draft-tail padding.
+    """
+    row_token_ids: list[int] = []
+    row_positions: list[int] = []
+    groups: list[tuple[Any, int, int]] = []
+    spans: list[tuple[int, int]] = []
+
+    for state, drafts, cache in zip(states, drafts_per_req, per_req_caches):
+        past_len = get_cache_seq_length(cache)
+        cand_tokens = [int(state.pending_token_id)] + drafts
+        start = len(row_token_ids)
+        row_token_ids.extend(cand_tokens)
+        row_positions.extend(range(past_len, past_len + len(cand_tokens)))
+        end = len(row_token_ids)
+        groups.append((cache, start, end))
+        spans.append((start, end))
+
+    try:
+        logits_all, pending_kv = run_row_batched_forward(
+            model=model,
+            row_token_ids=row_token_ids,
+            row_positions=row_positions,
+            groups=groups,
+            device=device,
+        )
+    except torch.cuda.OutOfMemoryError as exc:
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        raise RuntimeError(
+            f"CUDA out of memory during row-batched speculative verification (rows={len(row_token_ids)})."
+        ) from exc
+
+    forward_calls = 1
+    logits_per_req = [logits_all[start:end] for start, end in spans]
+    committed_all, keep_counts, fallback_indices = _score_speculative_slices(
+        states=states,
+        drafts_per_req=drafts_per_req,
+        logits_per_req=logits_per_req,
+        tie_guard_margin=tie_guard_margin,
+    )
+
+    commit_row_kv_slices(per_req_caches, pending_kv, keep_counts)
+    forward_calls += _finalize_speculative_fallbacks(
+        model=model,
+        states=states,
+        per_req_caches=per_req_caches,
+        committed_all=committed_all,
+        fallback_indices=fallback_indices,
+        device=device,
+        use_cache_position=use_cache_position,
+    )
+    return committed_all, forward_calls
+
+
 def run_batched_speculative_step(
     model: Any,
     states: list[RequestState],
@@ -203,14 +364,19 @@ def run_batched_speculative_step(
     tie_guard_margin: float = DEFAULT_TIE_GUARD_MARGIN,
 ) -> tuple[list[list[int]], int]:
     """
-    Batched prompt-lookup speculative verification across a length bucket.
+    Batched prompt-lookup speculative verification.
 
-    When no request in the bucket finds a lookup match (`k_max == 0`), delegates
-    directly to `run_batched_decode_step` with zero extra work.
+    When no request finds a lookup match (`k_max == 0`), delegates directly to
+    `run_batched_decode_step`. For real HF Qwen2 models, uses `q_len = 1` row-batched
+    verification so draft candidates never pad or trigger causal prefill SDPA.
     """
     if not states:
         return [], 0
-    if len(states) == 1:
+
+    per_req_caches = [state.past_key_values for state in states]
+    use_row_path = supports_row_decode(model, per_req_caches)
+
+    if len(states) == 1 and not use_row_path:
         toks, calls = run_speculative_decode_step(
             model=model,
             state=states[0],
@@ -222,7 +388,6 @@ def run_batched_speculative_step(
         return [toks], calls
 
     drafts_per_req: list[list[int]] = []
-    per_req_caches: list[Any] = []
     for state in states:
         if state.status != RequestStatus.DECODE:
             raise ValueError(
@@ -237,7 +402,6 @@ def run_batched_speculative_step(
             max_draft=draft_limit,
         )
         drafts_per_req.append(drafts)
-        per_req_caches.append(state.past_key_values)
 
     k_max = max(len(d) for d in drafts_per_req)
     if k_max == 0:
@@ -249,6 +413,17 @@ def run_batched_speculative_step(
             tie_guard_margin=tie_guard_margin,
         )
         return [[t] for t in tokens], calls
+
+    if use_row_path:
+        return _run_row_speculative_verify(
+            model=model,
+            states=states,
+            drafts_per_req=drafts_per_req,
+            per_req_caches=per_req_caches,
+            device=device,
+            use_cache_position=use_cache_position,
+            tie_guard_margin=tie_guard_margin,
+        )
 
     seq_len = 1 + k_max
     model_config = getattr(model, "config", None)
@@ -301,49 +476,13 @@ def run_batched_speculative_step(
 
     forward_calls = 1
     logits_all = outputs.logits  # [B, seq_len, vocab_size]
-    top2_vals, _ = torch.topk(logits_all, k=min(2, logits_all.shape[-1]), dim=-1)
-
-    committed_all: list[list[int]] = []
-    keep_counts: list[int] = []
-    fallback_indices: list[int] = []
-
-    for idx, (state, drafts) in enumerate(zip(states, drafts_per_req)):
-        row_committed: list[int] = []
-        matched_drafts = 0
-        hit_near_tie = False
-        valid_positions = 1 + len(drafts)
-
-        for pos in range(valid_positions):
-            if top2_vals.shape[-1] == 2 and tie_guard_margin > 0.0:
-                margin = float((top2_vals[idx, pos, 0] - top2_vals[idx, pos, 1]).item())
-                if margin <= tie_guard_margin:
-                    hit_near_tie = True
-                    break
-
-            target_tok = select_greedy_token(logits_all[idx, pos])
-            row_committed.append(target_tok)
-            state.generated_tokens.append(target_tok)
-            state.generated_count += 1
-            state.pending_token_id = target_tok
-
-            if state.is_finished:
-                state.status = RequestStatus.FINISHED
-                break
-
-            if pos < len(drafts) and target_tok == drafts[pos]:
-                matched_drafts += 1
-            else:
-                break
-
-        committed_all.append(row_committed)
-        if state.is_finished:
-            keep_counts.append(0)
-        elif hit_near_tie:
-            # Keep only `[old_pending] + accepted_before_tie` (`len(row_committed)` tokens).
-            keep_counts.append(len(row_committed))
-            fallback_indices.append(idx)
-        else:
-            keep_counts.append(1 + matched_drafts)
+    logits_per_req = [logits_all[idx, : 1 + len(drafts)] for idx, drafts in enumerate(drafts_per_req)]
+    committed_all, keep_counts, fallback_indices = _score_speculative_slices(
+        states=states,
+        drafts_per_req=drafts_per_req,
+        logits_per_req=logits_per_req,
+        tie_guard_margin=tie_guard_margin,
+    )
 
     scatter_batched_slice_updates(
         per_req_caches=per_req_caches,
@@ -351,14 +490,13 @@ def run_batched_speculative_step(
         max_past_len=max_past_len,
         keep_counts=keep_counts,
     )
-
-    for idx, state in enumerate(states):
-        if not state.is_finished:
-            state.past_key_values = per_req_caches[idx]
-
-    for idx in fallback_indices:
-        exact_tok = run_decode_step(model, states[idx], device, use_cache_position=use_cache_position)
-        committed_all[idx].append(exact_tok)
-        forward_calls += 1
-
+    forward_calls += _finalize_speculative_fallbacks(
+        model=model,
+        states=states,
+        per_req_caches=per_req_caches,
+        committed_all=committed_all,
+        fallback_indices=fallback_indices,
+        device=device,
+        use_cache_position=use_cache_position,
+    )
     return committed_all, forward_calls

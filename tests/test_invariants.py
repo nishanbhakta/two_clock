@@ -332,6 +332,79 @@ class TestEngineInvariants(unittest.TestCase):
             self.assertTrue(torch.equal(restored.layers[li].keys, c_full.layers[li].keys[:, :, :8, :]))
             self.assertTrue(torch.equal(restored.layers[li].values, c_full.layers[li].values[:, :, :8, :]))
 
+    def test_6_row_decode_and_speculative_match_stock_qwen2(self):
+        """
+        Verify GEMM-batched `row_decode` with unpadded per-request `q_len=1` attention
+        matches stock `Qwen2ForCausalLM` decode & KV caches on mixed sequence lengths.
+        """
+        from transformers import Qwen2Config, Qwen2ForCausalLM
+        from src.prefill import run_prefill_chunk
+
+        torch.manual_seed(0)
+        cfg = Qwen2Config(
+            vocab_size=64,
+            hidden_size=64,
+            intermediate_size=128,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            max_position_embeddings=256,
+        )
+        cfg._attn_implementation = "sdpa"
+        model = Qwen2ForCausalLM(cfg).eval()
+
+        # Mixed-length prompts that exceed typical padding limits (len=5 vs len=19)
+        p0 = [1, 2, 3, 4, 5]
+        p1 = [10, 11, 12, 13, 14, 15, 10, 11, 12, 13, 14, 15, 10, 11, 12, 13, 14, 15, 10]
+
+        def make_decoded_state(rid: str, prompt: list[int], budget: int) -> RequestState:
+            st = RequestState(rid, 0.0, prompt, budget, RequestStatus.PREFILL)
+            run_prefill_chunk(model, st, chunk_size=128, device="cpu", use_cache_position=True)
+            return st
+
+        # Reference unbatched stock path
+        ref0 = make_decoded_state("ref0", p0, 6)
+        ref1 = make_decoded_state("ref1", p1, 6)
+        from src.decode import run_decode_step
+        exp0 = [run_decode_step(model, ref0, "cpu", use_cache_position=True) for _ in range(3)]
+        exp1 = [run_decode_step(model, ref1, "cpu", use_cache_position=True) for _ in range(3)]
+
+        # Batched row-decode path (mixed lengths in one pass)
+        s0 = make_decoded_state("s0", p0, 6)
+        s1 = make_decoded_state("s1", p1, 6)
+        got0, got1 = [], []
+        for _ in range(3):
+            toks, _ = run_batched_decode_step(model, [s0, s1], device="cpu", tie_guard_margin=0.0)
+            got0.append(toks[0])
+            got1.append(toks[1])
+
+        self.assertEqual(got0, exp0)
+        self.assertEqual(got1, exp1)
+        for li in range(2):
+            self.assertTrue(torch.allclose(s0.past_key_values.layers[li].keys, ref0.past_key_values.layers[li].keys, atol=1e-5))
+            self.assertTrue(torch.allclose(s1.past_key_values.layers[li].keys, ref1.past_key_values.layers[li].keys, atol=1e-5))
+
+        # Batched speculative row-decode path (verify exact tokens & exact final KV cache lengths)
+        sp0 = make_decoded_state("sp0", p0, 6)
+        sp1 = make_decoded_state("sp1", p1, 6)
+        while sp0.generated_count < 4 or sp1.generated_count < 4:
+            active = [s for s in (sp0, sp1) if s.status == RequestStatus.DECODE]
+            if not active:
+                break
+            run_batched_speculative_step(model, active, device="cpu", max_draft=4, tie_guard_margin=0.0)
+
+        # Compare prefix up to min generated count against stock decode
+        ref0_b = make_decoded_state("rb0", p0, 6)
+        ref1_b = make_decoded_state("rb1", p1, 6)
+        while ref0_b.generated_count < sp0.generated_count:
+            run_decode_step(model, ref0_b, "cpu", use_cache_position=True)
+        while ref1_b.generated_count < sp1.generated_count:
+            run_decode_step(model, ref1_b, "cpu", use_cache_position=True)
+        self.assertEqual(sp0.generated_tokens, ref0_b.generated_tokens)
+        self.assertEqual(sp1.generated_tokens, ref1_b.generated_tokens)
+        self.assertEqual(sp0.past_key_values.get_seq_length(), ref0_b.past_key_values.get_seq_length())
+        self.assertEqual(sp1.past_key_values.get_seq_length(), ref1_b.past_key_values.get_seq_length())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -21,6 +21,7 @@ from src.kv_cache import supports_cache_position
 from src.prefill import run_prefill_chunk
 from src.prefix_cache import PrefixCache
 from src.request_manager import RequestManager
+from src.row_decode import supports_row_decode
 from src.scheduler import AdaptiveChunkScheduler, BaselineScheduler
 from src.speculative import run_batched_speculative_step
 
@@ -95,9 +96,17 @@ class BaselineEngine:
 
         plan = self.scheduler.plan_step(self.request_manager)
 
-        # 1. Decode phase: speculative/batched decode when enabled, else 1 forward per request.
+        # 1. Decode phase: row-batched/speculative decode when enabled, else 1 forward per request.
         if plan.batch_decode and plan.decode_requests:
-            for bucket in group_decode_buckets(plan.decode_requests, max_pad=plan.max_decode_pad):
+            use_row_path = supports_row_decode(
+                self.target, [req.past_key_values for req in plan.decode_requests]
+            )
+            buckets = (
+                [plan.decode_requests]
+                if use_row_path
+                else group_decode_buckets(plan.decode_requests, max_pad=plan.max_decode_pad)
+            )
+            for bucket in buckets:
                 if plan.use_speculative and plan.max_spec_draft > 0:
                     committed_lists, calls = run_batched_speculative_step(
                         model=self.target,

@@ -25,6 +25,11 @@ from src.kv_cache import (
     scatter_batched_cache_updates,
 )
 from src.request_manager import RequestState, RequestStatus
+from src.row_decode import (
+    commit_row_kv_slices,
+    run_row_batched_forward,
+    supports_row_decode,
+)
 
 
 DEFAULT_MAX_DECODE_PAD = 64
@@ -120,6 +125,10 @@ def run_batched_decode_step(
     Generate one token for each request in `states` using one batched forward,
     falling back to `batch=1` only for any row with an FP16 near-tie margin.
 
+    Uses GEMM-batched linear layers + unpadded per-request `q_len=1` attention
+    (`run_row_batched_forward`) for real Qwen2 + `DynamicCache` models so left-
+    padding SDPA drift and per-step batched KV copies are avoided cleanly.
+
     Returns `(committed_token_ids, forward_calls_executed)`.
     """
     if not states:
@@ -139,37 +148,62 @@ def run_batched_decode_step(
         pending_tokens.append(state.pending_token_id)
         per_req_caches.append(state.past_key_values)
 
-    model_config = getattr(model, "config", None)
-    batched_cache, past_lengths = build_batched_cache(per_req_caches, model_config=model_config)
-    input_ids, attention_mask, position_ids, cache_position = build_batched_decode_inputs(
-        past_lengths=past_lengths,
-        token_ids=pending_tokens,
-        device=device,
-    )
+    use_row_path = supports_row_decode(model, per_req_caches)
+    pending_kv = None
+    batched_outputs_kv = None
 
-    forward_kwargs: dict[str, Any] = {
-        "input_ids": input_ids,
-        "attention_mask": attention_mask,
-        "position_ids": position_ids,
-        "past_key_values": batched_cache,
-        "use_cache": True,
-    }
-    if use_cache_position:
-        forward_kwargs["cache_position"] = cache_position
+    if use_row_path:
+        past_lengths = [get_cache_seq_length(c) for c in per_req_caches]
+        groups = [(c, idx, idx + 1) for idx, c in enumerate(per_req_caches)]
+        try:
+            logits_last, pending_kv = run_row_batched_forward(
+                model=model,
+                row_token_ids=pending_tokens,
+                row_positions=past_lengths,
+                groups=groups,
+                device=device,
+            )
+        except torch.cuda.OutOfMemoryError as exc:
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            raise RuntimeError(
+                f"CUDA out of memory during row-batched decode (batch={len(states)}, "
+                f"max_past_len={max(past_lengths)})."
+            ) from exc
+    else:
+        model_config = getattr(model, "config", None)
+        batched_cache, past_lengths = build_batched_cache(per_req_caches, model_config=model_config)
+        input_ids, attention_mask, position_ids, cache_position = build_batched_decode_inputs(
+            past_lengths=past_lengths,
+            token_ids=pending_tokens,
+            device=device,
+        )
 
-    try:
-        with torch.inference_mode():
-            outputs = model(**forward_kwargs)
-    except torch.cuda.OutOfMemoryError as exc:
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
-        raise RuntimeError(
-            f"CUDA out of memory during batched decode (batch={len(states)}, "
-            f"max_past_len={max(past_lengths)})."
-        ) from exc
+        forward_kwargs: dict[str, Any] = {
+            "input_ids": input_ids,
+            "attention_mask": attention_mask,
+            "position_ids": position_ids,
+            "past_key_values": batched_cache,
+            "use_cache": True,
+        }
+        if use_cache_position:
+            forward_kwargs["cache_position"] = cache_position
+
+        try:
+            with torch.inference_mode():
+                outputs = model(**forward_kwargs)
+        except torch.cuda.OutOfMemoryError as exc:
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            raise RuntimeError(
+                f"CUDA out of memory during batched decode (batch={len(states)}, "
+                f"max_past_len={max(past_lengths)})."
+            ) from exc
+
+        logits_last = outputs.logits[:, -1, :]
+        batched_outputs_kv = outputs.past_key_values
 
     forward_calls = 1
-    logits_last = outputs.logits[:, -1, :]
 
     # Check top-2 logit margins so rare FP16 ties/near-ties are verified with exact batch=1.
     top2_vals, _ = torch.topk(logits_last, k=min(2, logits_last.shape[-1]), dim=-1)
@@ -186,8 +220,12 @@ def run_batched_decode_step(
     else:
         safe_indices = list(range(len(states)))
 
-    # Update caches and state for all clear-margin rows from the batched forward.
-    scatter_batched_cache_updates(per_req_caches, outputs.past_key_values, indices=safe_indices)
+    # Commit KV updates ONLY for clear-margin rows; ambiguous rows keep untouched caches.
+    if use_row_path:
+        keep_counts = [1 if i in set(safe_indices) else 0 for i in range(len(states))]
+        commit_row_kv_slices(per_req_caches, pending_kv, keep_counts)
+    else:
+        scatter_batched_cache_updates(per_req_caches, batched_outputs_kv, indices=safe_indices)
 
     committed: list[int] = [0] * len(states)
     for idx in safe_indices:
@@ -201,7 +239,7 @@ def run_batched_decode_step(
             state.status = RequestStatus.FINISHED
         committed[idx] = next_token_id
 
-    # Re-verify only ambiguous near-tie rows on their untouched unpadded caches.
+    # Re-verify only ambiguous near-tie rows on their untouched unpadded caches (M=1).
     for idx in ambiguous_indices:
         committed[idx] = run_decode_step(model, states[idx], device, use_cache_position)
         forward_calls += 1
